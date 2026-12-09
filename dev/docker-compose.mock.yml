@@ -9,7 +9,7 @@
 # the end-to-end test.
 #
 # Host ports are moved up by 10000 so this can run next to a real stack:
-# exporter 19810, Prometheus 19090, Alertmanager 19093, Mailpit 18025, Grafana 13000.
+# exporter 19810, Prometheus 19090, Alertmanager 19093, Grafana 13000.
 
 name: octopus-exporter-mock
 
@@ -40,10 +40,6 @@ services:
   alertmanager:
     ports: !override
       - "127.0.0.1:19093:9093"
-
-  mailpit:
-    ports: !override
-      - "127.0.0.1:18025:8025"
 
   grafana:
     environment:

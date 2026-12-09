@@ -59,16 +59,6 @@ services:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:9093:9093"
-    depends_on:
-      - mailpit
-
-  # Local mail catcher: shows the emails Alertmanager sends at http://localhost:8025.
-  # Remove it in production and point Alertmanager at your SMTP server.
-  mailpit:
-    <<: *hardening
-    image: axllent/mailpit:v1.34.1
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:8025:8025"
 
   grafana:
     <<: *hardening

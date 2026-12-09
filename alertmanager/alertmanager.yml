@@ -1,16 +1,14 @@
 # Alertmanager routing for Octopus Deploy alerts.
-# Local stack: email goes to Mailpit (http://localhost:8025); nothing leaves your machine.
-# Production: replace the global SMTP settings and the email addresses below.
+# Email isn't delivered until you set your SMTP server and the addresses below:
+# example.com is a placeholder, so Alertmanager logs a failed send for each
+# notification until then. Alerts still show at http://localhost:9093.
 
 global:
-  smtp_smarthost: mailpit:1025
+  smtp_smarthost: smtp.example.com:587
   smtp_from: alertmanager@example.com
-  smtp_require_tls: false
-  # Production example:
-  # smtp_smarthost: smtp.example.com:587
+  smtp_require_tls: true
   # smtp_auth_username: alertmanager@example.com
   # smtp_auth_password_file: /etc/alertmanager/secrets/smtp_password
-  # smtp_require_tls: true
 
 route:
   receiver: platform-team

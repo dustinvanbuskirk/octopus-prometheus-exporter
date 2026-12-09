@@ -8,7 +8,7 @@ has at least one sample and that a few values match the mock's data. A second
 check points the exporter at a server that redirects to another host and fails
 if the API key reaches that host. A third runs the mock as a key with too few
 permissions, and checks that check_permissions.py names each problem and that
-the exporter still finds spaces /api/spaces/all leaves out. It exits non-zero and prints what is wrong if
+the exporter logs what to change rather than working around it. It exits non-zero and prints what is wrong if
 anything fails.
 """
 
@@ -198,8 +198,13 @@ def check_permission_checker():
                 problems.append(f"restricted key: report doesn't mention {wanted!r}")
         values, log = run_exporter(url, lambda v: v.get("octopus_inventory_up") == 1)
         logs.append(log)
-        if values.get("octopus_spaces") != 2:
-            problems.append(f"exporter with a member-only key: expected 2 spaces, got {values.get('octopus_spaces')}")
+        if values.get("octopus_spaces") != 1:
+            problems.append(f"exporter with a member-only key: expected 1 space, got {values.get('octopus_spaces')}")
+        for wanted in ("ACTION NEEDED: the service account is a member of Platform",
+                       "ACTION NEEDED: Octopus refused /api/licenses/licenses-current-usage (HTTP 403)",
+                       "ACTION NEEDED: Octopus refused /api/Spaces-n/teams/all (HTTP 403) in Default"):
+            if wanted not in log:
+                problems.append(f"exporter log doesn't say {wanted!r}")
     finally:
         mock.terminate()
     return problems, "\n".join(logs)

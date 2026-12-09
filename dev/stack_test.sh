@@ -7,7 +7,8 @@
 #
 # It checks that the exporter is scraped, the alert rules and Alertmanager
 # config load, all seven dashboards are provisioned, every panel query runs,
-# and a test alert reaches Mailpit. The stack uses ports 1xxxx (see
+# Alertmanager receives a test alert and routes each team's alerts to the right
+# receiver. The stack uses ports 1xxxx (see
 # dev/docker-compose.mock.yml), so it can run next to a real stack.
 set -euo pipefail
 
@@ -84,8 +85,13 @@ then pass "every dashboard query runs"; else fail "every dashboard query runs"; 
 
 compose exec -T alertmanager amtool alert add alertname=StackTestAlert severity=warning team=platform \
   octopus_instance=local --alertmanager.url=http://localhost:9093 >/dev/null
-mail_arrived() { curl -sf http://127.0.0.1:18025/api/v1/messages | grep -q StackTestAlert; }
-if wait_for 90 mail_arrived; then pass "a test alert reaches Mailpit"; else fail "a test alert reaches Mailpit"; fi
+alert_received() { curl -sf http://127.0.0.1:19093/api/v2/alerts | grep -q StackTestAlert; }
+if wait_for 30 alert_received; then pass "Alertmanager receives a test alert"; else fail "Alertmanager receives a test alert"; fi
+
+# Delivery depends on your SMTP server, so check where each kind of alert is routed instead.
+route() { compose exec -T alertmanager amtool config routes test --config.file=/etc/alertmanager/alertmanager.yml "$@"; }
+if [[ "$(route team=licensing severity=warning)" == licensing-team && "$(route team=platform severity=critical)" == platform-team ]]
+then pass "alerts route to the licensing and platform teams"; else fail "alerts route to the licensing and platform teams"; fi
 
 if ((failures)); then
   echo "$failures check(s) failed. Exporter log:"

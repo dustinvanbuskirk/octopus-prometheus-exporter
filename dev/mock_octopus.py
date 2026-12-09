@@ -190,6 +190,10 @@ PERMISSIONS = {
 }
 
 
+class BadRequest(Exception):
+    """Raised by a route to answer 400 with Octopus's validation error shape."""
+
+
 def route(path, query):
     if path == "/api":
         return {"Version": "2026.3.1234"}
@@ -211,10 +215,13 @@ def route(path, query):
     if path == "/api/licenses/licenses-current-status":
         return {"IsCompliant": True, "DaysToEffectiveExpiryDate": 120}
     if path == "/api/deploymentfreezes":
-        return {"DeploymentFreezes": [
-            {"Start": ago(60), "End": ahead(days=1)},
-            {"Start": ahead(days=3), "End": ahead(days=4)},
-        ]}
+        # Like Octopus, refuse the request unless both skip and take are given.
+        missing = [f"The {k.title()} field is required." for k in ("skip", "take") if k not in query]
+        if missing:
+            raise BadRequest(missing)
+        freezes = [{"Start": ago(60), "End": ahead(days=1)}, {"Start": ahead(days=3), "End": ahead(days=4)}]
+        skip, take = int(query["skip"]), int(query["take"])
+        return {"DeploymentFreezes": freezes[skip:skip + take], "Count": len(freezes)}
     if path == "/api/tasks":
         return tasks(query)
     match = re.match(r"/api/(Spaces-\d+)/(.*)", path)
@@ -236,7 +243,10 @@ class Handler(BaseHTTPRequestHandler):
         if denied:
             return self.reply(403, {"ErrorMessage": "You do not have permission to perform this action. "
                                     "Please contact your Octopus administrator. Missing permission: MockDenied"})
-        body = route(url.path, query)
+        try:
+            body = route(url.path, query)
+        except BadRequest as err:
+            return self.reply(400, {"ErrorMessage": "There was a problem with your request.", "Errors": err.args[0]})
         if body is None:
             return self.reply(404, {"ErrorMessage": f"Mock has no route for {url.path}"})
         self.reply(200, body)

@@ -64,7 +64,7 @@ SYSTEM_CHECKS = [
         "needed_for": "octopus_node_* task cap and node health (Task cap dashboard)",
     },
     {
-        "name": "Deployment freezes", "path": "/api/deploymentfreezes", "params": {"includeComplete": "false", "take": 1},
+        "name": "Deployment freezes", "path": "/api/deploymentfreezes", "params": {"includeComplete": "false", "skip": 0, "take": 1},
         "permission": "a system-level role (see below)", "level": SYSTEM,
         "needed_for": "octopus_deployment_freezes (Overview dashboard)",
     },
@@ -102,13 +102,14 @@ SPACE_CHECKS = [
      "needed_for": "manual interventions and guided failures (Interventions)"},
 ]
 
-# Shown for refused system-level calls: the docs name no separate permission for
-# them, so the advice is the built-in roles that hold every system permission.
+# Shown for refused system-level calls. The exporter only ever needs read-only
+# access, so the advice never goes beyond a view role.
 SYSTEM_ROLE_ADVICE = (
-    "Octopus's docs don't name a separate permission for license, node or freeze data. Read the "
-    "'Missing permission' in Octopus's message above. A team that isn't scoped to a space and has "
-    "the built-in Read Only role is the least-privileged option to try first; System Manager is "
-    "the fallback."
+    "license, node and freeze data is instance-wide, so a role granted in a space can't unlock it. "
+    "Add the service account to a team that's accessible in all spaces, with the built-in Read Only "
+    "role. Read Only is confirmed to read license data. If it still can't read node or freeze data, "
+    "leave those metrics out: their panels stay empty and the exporter logs a warning, but everything "
+    "else keeps working."
 )
 
 
@@ -217,6 +218,8 @@ def show_user_permissions(client, user_id, spaces_by_id):
         print(f"  Couldn't read the user's permissions (HTTP {status}); the checks above still apply.")
         return
     system = sorted(body.get("SystemPermissions") or [])
+    print("  These are the user's permissions. An API key created as read-only can only view, whatever the "
+          "user holds, so a key for the exporter should always be created that way.")
     print(f"  System permissions: {', '.join(system) if system else 'none'}")
     teams = body.get("Teams") or []
     if teams:
@@ -355,25 +358,25 @@ def main():
             print(f"   Octopus says: {p['server_says']}")
         if p["what"] == "Spaces missing from /api/spaces/all":
             print("   Fix: the exporter lists spaces with /api/spaces/all, which needs the system permission "
-                  "SpaceView. Add the user to a team that isn't scoped to a space and has the built-in Read Only "
-                  "role (it holds SpaceView, TaskView and EventView), or to a role that includes SpaceView.")
+                  "SpaceView, and system permissions only apply on a team that's accessible in all spaces. Add the "
+                  "service account to such a team with a read-only role, such as the built-in Read Only role "
+                  "(it holds SpaceView, TaskView and EventView). Until then, the exporter skips these spaces and "
+                  "logs a warning naming them.")
         elif p["level"] == SYSTEM:
             print("   Fix: " + (f"grant {p['permission']} at system level (a team not scoped to a space). "
                                  if p["permission"] else "") + "See 'Instance-wide data' below.")
         elif p["permission"]:
             print(f"   Fix: grant {p['permission']} in {p['space'] or 'each space'}. The built-in Space Viewer role "
-                  "holds every view permission the exporter needs in a space; add it to a team scoped to "
-                  f"{p['space'] or 'the space'} that the user is in.")
+                  "is read-only and holds every view permission the exporter needs in a space: give it to a team "
+                  f"the service account is in, scoped to {p['space'] or 'the space'} or accessible in all spaces.")
         elif p["status"] in (0, 500, 502, 503, 504):
             print("   Fix: the call didn't complete. Check the server's health and REQUEST_TIMEOUT_SECONDS, then run again.")
         print()
     if any(p["level"] == SYSTEM and p["what"] != "Spaces missing from /api/spaces/all" for p in report.problems):
         print(f"Instance-wide data: {SYSTEM_ROLE_ADVICE}\n")
-    if any(p["what"] == "Spaces missing from /api/spaces/all" for p in report.problems):
-        print("This exporter version also adds the spaces the user is a member of, so those spaces are collected "
-              "even without SpaceView. Older versions miss them.\n")
     for warning in report.warnings:
         print(f"Note: {warning}")
+    print("Every fix above is a read-only role: the exporter never needs permission to change anything.")
     print("New permissions apply to the key at once; there's no need to create a new key. Run this again to confirm.")
     return 1
 
