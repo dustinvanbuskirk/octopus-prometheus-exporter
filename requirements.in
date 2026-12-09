@@ -1,0 +1,6 @@
+# Direct dependencies of exporter.py. requirements.txt pins these and everything
+# they pull in, with hashes. To update it, run from the repository root:
+#   docker run --rm -v "$PWD":/w -w /w python:3.13-slim sh -c \
+#     "pip install pip-tools && pip-compile --generate-hashes --strip-extras --no-header requirements.in"
+prometheus-client
+requests

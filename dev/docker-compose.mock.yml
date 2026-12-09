@@ -1,0 +1,52 @@
+# Runs the whole stack against dev/mock_octopus.py instead of a real Octopus Server.
+#
+#   OCTOPUS_URL=mock OCTOPUS_API_KEY=mock GRAFANA_ADMIN_PASSWORD=mock \
+#     docker compose -f docker-compose.yml -f dev/docker-compose.mock.yml up -d --build
+#
+# The three variables only satisfy docker-compose.yml's required settings; the
+# values below replace them. Paths are relative to the repository root, because
+# Compose resolves them from the first file. GitHub Actions uses this file for
+# the end-to-end test.
+#
+# Host ports are moved up by 10000 so this can run next to a real stack:
+# exporter 19810, Prometheus 19090, Alertmanager 19093, Mailpit 18025, Grafana 13000.
+
+name: octopus-exporter-mock
+
+services:
+  mock-octopus:
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    command: ["python", "/dev-tools/mock_octopus.py", "18080"]
+    environment:
+      MOCK_BIND: 0.0.0.0
+    volumes:
+      - ./dev:/dev-tools:ro
+    user: "65534:65534"
+    read_only: true
+
+  octopus-exporter:
+    environment:
+      OCTOPUS_URL: http://mock-octopus:18080
+      OCTOPUS_API_KEY: API-TEST
+    depends_on:
+      - mock-octopus
+    ports: !override
+      - "127.0.0.1:19810:9810"
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:19090:9090"
+
+  alertmanager:
+    ports: !override
+      - "127.0.0.1:19093:9093"
+
+  mailpit:
+    ports: !override
+      - "127.0.0.1:18025:8025"
+
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: mock-stack-only
+    ports: !override
+      - "127.0.0.1:13000:3000"

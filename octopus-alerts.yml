@@ -1,0 +1,98 @@
+# Alert rules for the Octopus Deploy exporter.
+# Labels: severity (info | warning | critical) and team (platform | licensing).
+# Alertmanager routes on the team label; see alertmanager/alertmanager.yml.
+groups:
+  - name: octopus-capacity
+    rules:
+      - alert: OctopusTaskQueueBacklog
+        expr: |
+          sum by (octopus_instance) (octopus_tasks{state="Queued"}) > 0
+          and sum by (octopus_instance) (octopus_tasks{state="Executing"})
+            >= sum by (octopus_instance) (octopus_task_cap)
+        for: 15m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "Tasks have queued behind a full task cap for 15 minutes on {{ $labels.octopus_instance }}"
+          action: "Raise the node task cap or add an Octopus Server node."
+
+      - alert: OctopusQueueWaitWarning
+        expr: max by (octopus_instance) (octopus_task_oldest_queued_seconds) > 1800
+        for: 5m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "A task has waited {{ $value | humanizeDuration }} in the queue on {{ $labels.octopus_instance }}"
+          action: "Check the Tasks page for a stuck task, a held lock or a full task cap."
+
+      - alert: OctopusQueueWaitCritical
+        expr: max by (octopus_instance) (octopus_task_oldest_queued_seconds) > 7200
+        for: 5m
+        labels: {severity: critical, team: platform}
+        annotations:
+          summary: "A task has waited {{ $value | humanizeDuration }} in the queue on {{ $labels.octopus_instance }}"
+          action: "Work is blocked. Add capacity or clear the blocking task now."
+
+      - alert: OctopusTaskCapSaturated
+        expr: |
+          sum by (octopus_instance) (octopus_node_running_tasks)
+          / sum by (octopus_instance) (octopus_task_cap) > 0.9
+        for: 30m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "Task cap usage has been above 90% for 30 minutes on {{ $labels.octopus_instance }}"
+          action: "Plan more capacity before queues form."
+
+      - alert: OctopusDeploymentsSlowerThanNormal
+        expr: |
+          histogram_quantile(0.95, sum by (octopus_instance, le) (rate(octopus_task_duration_seconds_bucket{task="Deploy"}[1h])))
+          > 2 * histogram_quantile(0.95, sum by (octopus_instance, le) (rate(octopus_task_duration_seconds_bucket{task="Deploy"}[7d])))
+        for: 30m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "Deployments on {{ $labels.octopus_instance }} are taking more than twice their 7-day norm"
+          action: "Check deployment targets and workers for CPU, memory or disk pressure."
+
+  - name: octopus-health
+    rules:
+      - alert: OctopusExporterDown
+        expr: octopus_up == 0 or absent(octopus_up)
+        for: 5m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "The exporter cannot reach the Octopus API"
+          action: "Check the exporter logs, the API key and the network path to Octopus."
+
+      - alert: OctopusNodeOffline
+        expr: octopus_node_offline == 1
+        for: 10m
+        labels: {severity: critical, team: platform}
+        annotations:
+          summary: "Octopus node {{ $labels.node }} on {{ $labels.octopus_instance }} is offline"
+          action: "Check the node's host and the Octopus Server service."
+
+      - alert: OctopusDeploymentFailureRate
+        expr: |
+          sum by (octopus_instance) (increase(octopus_tasks_completed_total{task="Deploy",state="Failed"}[1h]))
+          / sum by (octopus_instance) (increase(octopus_tasks_completed_total{task="Deploy"}[1h])) > 0.2
+        for: 15m
+        labels: {severity: warning, team: platform}
+        annotations:
+          summary: "More than 20% of deployments failed in the last hour on {{ $labels.octopus_instance }}"
+          action: "Review recent failed deployments for a shared cause."
+
+  - name: octopus-licensing
+    rules:
+      - alert: OctopusLicenseNearLimit
+        expr: octopus_license_usage / octopus_license_limit > 0.9
+        for: 1h
+        labels: {severity: warning, team: licensing}
+        annotations:
+          summary: "{{ $labels.limit }} usage on {{ $labels.octopus_instance }} is {{ $value | humanizePercentage }} of the licensed limit"
+          action: "Contact your Octopus account manager to plan a license change."
+
+      - alert: OctopusLicenseForecastExceeded
+        expr: predict_linear(octopus_license_usage[14d], 30 * 86400) > octopus_license_limit
+        for: 6h
+        labels: {severity: info, team: licensing}
+        annotations:
+          summary: "{{ $labels.limit }} usage on {{ $labels.octopus_instance }} is on track to pass the licensed limit within 30 days"
+          action: "Start the budget and license conversation now."

@@ -1,0 +1,11 @@
+# Accepted Trivy findings. Each entry needs a reason and an expiry date, after
+# which Trivy reports it again so it gets looked at.
+vulnerabilities:
+  - id: CVE-2026-136270
+    paths: []
+    statement: >-
+      glibc OUTPUT_CHARSET handling. Fixed in Debian 2.41-12+deb13u6 but not yet
+      in the distroless base image. Needs an attacker-controlled environment
+      variable; the container's environment is set only by whoever deploys it.
+      Remove this entry once Dependabot moves the base image past the fix.
+    expired_at: 2027-01-31

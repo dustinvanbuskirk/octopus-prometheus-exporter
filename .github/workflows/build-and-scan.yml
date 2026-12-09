@@ -1,0 +1,135 @@
+# Builds the exporter image, tests it and scans it with Trivy.
+#
+# Runs on every push to main and every pull request, and weekly so newly
+# published CVEs in an unchanged image are still caught.
+#
+# Supply chain: every action is GitHub's own, pinned to a full commit SHA (the
+# version is in the comment beside it). Trivy runs from its official image,
+# pinned by digest, rather than through a third-party action. Dependabot
+# (.github/dependabot.yml) proposes updates to all of these.
+
+name: Build and scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  IMAGE: octopus-exporter:ci
+
+jobs:
+  test:
+    name: Code checks and smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"   # same minor version as the runtime image
+
+      - name: Install pinned dependencies
+        run: pip install --require-hashes -r requirements.txt
+
+      - name: Smoke test against the mock Octopus Server
+        run: python dev/smoke_test.py
+
+      - name: Dashboards match their generator
+        run: |
+          python grafana/build_dashboards.py
+          git diff --exit-code grafana/dashboards
+
+      - name: Static analysis (bandit) and dependency audit (pip-audit)
+        run: |
+          pip install bandit==1.9.4 pip-audit==2.10.1
+          bandit -q -r exporter.py dev grafana/build_dashboards.py
+          pip-audit -r requirements.txt --require-hashes --progress-spinner off
+
+  stack:
+    name: End-to-end stack test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the stack against the mock and check it
+        run: dev/stack_test.sh
+
+  image:
+    name: Build and scan image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: test
+    permissions:
+      contents: read
+      security-events: write   # upload Trivy results to the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build --pull -t "$IMAGE" .
+
+      # Full report of every severity, for the Security > Code scanning tab.
+      - name: Trivy image report (SARIF)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD":/work -w /work "$TRIVY_IMAGE" \
+            image --scanners vuln,secret --ignorefile .trivyignore.yaml \
+            --format sarif --output trivy-image.sarif "$IMAGE"
+
+      # Code scanning is free for public repositories; private ones need GitHub
+      # Advanced Security. Without it this step fails, which doesn't fail the
+      # job: the gate below still decides whether the image passes.
+      - name: Upload report to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      # The gate: fail on any HIGH or CRITICAL vulnerability that has a fix, or
+      # any secret baked into the image. Accepted exceptions live in
+      # .trivyignore.yaml, each with a reason and an expiry date.
+      - name: Trivy image gate
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD":/work -w /work "$TRIVY_IMAGE" \
+            image --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile .trivyignore.yaml --exit-code 1 "$IMAGE"
+
+      - name: Trivy misconfiguration and secret scan of the repository
+        run: |
+          docker run --rm -v "$PWD":/work:ro -w /work "$TRIVY_IMAGE" \
+            fs --scanners misconfig,secret --severity HIGH,CRITICAL --exit-code 1 .
+
+      - name: Software bill of materials (CycloneDX)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD":/work -w /work "$TRIVY_IMAGE" \
+            image --format cyclonedx --output sbom.cdx.json "$IMAGE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trivy-reports
+          path: |
+            trivy-image.sarif
+            sbom.cdx.json
+          if-no-files-found: ignore

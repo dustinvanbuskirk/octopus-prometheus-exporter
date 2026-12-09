@@ -1,0 +1,93 @@
+# Local validation stack: Octopus exporter + Prometheus + Alertmanager + Grafana.
+# Usage: cp .env.example .env  (fill in values)  then  docker compose up -d --build
+#
+# Every port is published on 127.0.0.1 only, so nothing is reachable from other
+# machines. Set BIND_ADDRESS=0.0.0.0 in .env only on a host behind a firewall,
+# and put Prometheus and Alertmanager behind a reverse proxy with sign-in first:
+# neither has authentication of its own.
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  octopus-exporter:
+    <<: *hardening
+    build: .
+    image: octopus-exporter:local
+    environment:
+      OCTOPUS_URL: ${OCTOPUS_URL:?Set OCTOPUS_URL in .env}
+      OCTOPUS_API_KEY: ${OCTOPUS_API_KEY:?Set OCTOPUS_API_KEY in .env}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+      INVENTORY_INTERVAL_SECONDS: ${INVENTORY_INTERVAL_SECONDS:-600}
+      SPACE_FILTER: ${SPACE_FILTER:-.*}
+      ENABLE_TENANT_METRICS: ${ENABLE_TENANT_METRICS:-true}
+      ENABLE_DEFECT_SCAN: ${ENABLE_DEFECT_SCAN:-true}
+      VERIFY_TLS: ${VERIFY_TLS:-true}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9810:9810"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # The exporter writes nothing to disk and needs no Linux capabilities.
+    read_only: true
+    cap_drop:
+      - ALL
+
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./octopus-alerts.yml:/etc/prometheus/octopus-alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9090:9090"
+    depends_on:
+      - octopus-exporter
+      - alertmanager
+
+  alertmanager:
+    <<: *hardening
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9093:9093"
+    depends_on:
+      - mailpit
+
+  # Local mail catcher: shows the emails Alertmanager sends at http://localhost:8025.
+  # Remove it in production and point Alertmanager at your SMTP server.
+  mailpit:
+    <<: *hardening
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8025:8025"
+
+  grafana:
+    <<: *hardening
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  prometheus-data:
+  grafana-data:
