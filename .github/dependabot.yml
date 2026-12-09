@@ -17,7 +17,7 @@ updates:
     schedule:
       interval: weekly
 
-  # Prometheus, Alertmanager, Grafana, Mailpit and the mock's Python image.
+  # Prometheus, Alertmanager, Grafana and the mock's Python image.
   - package-ecosystem: docker-compose
     directories: ["/", "/dev"]
     schedule:

@@ -23,7 +23,6 @@ changing that.
 | http://localhost:9810/metrics | Exporter output |
 | http://localhost:9090 | Prometheus (Status > Targets, Alerts) |
 | http://localhost:9093 | Alertmanager |
-| http://localhost:8025 | Mailpit, shows the alert emails Alertmanager sends |
 | http://localhost:3000 | Grafana, folder "Octopus Deploy" |
 
 Check the configuration and send a test alert:
@@ -34,13 +33,61 @@ Check the configuration and send a test alert:
       severity=warning team=platform octopus_instance=local \
       --alertmanager.url=http://localhost:9093
 
+Alertmanager doesn't send email until you set your SMTP server in
+`alertmanager/alertmanager.yml` (the defaults are `example.com` placeholders),
+or switch the receivers to a Teams webhook. Until then, alerts show in
+Alertmanager at http://localhost:9093.
+
 Stop it with `docker compose down` (add `-v` to delete stored data).
+
+## Check the API key's permissions
+
+If a dashboard is empty or a space is missing, check what the key can read:
+
+    docker compose run --rm --build --entrypoint python3 octopus-exporter /app/check_permissions.py
+
+Or without Docker (Python 3.10 or later, no packages needed):
+
+    OCTOPUS_URL=https://octopus.example.com OCTOPUS_API_KEY=API-XXXX python3 check_permissions.py
+
+It calls every endpoint the exporter uses, in every space, with GET requests
+only, and never prints the key. For each call Octopus refuses, it shows the
+metrics and dashboards that go empty, Octopus's own message and the
+permission to grant. It exits 0 when everything is readable, 1 when something
+is refused and 2 when the URL or key doesn't work.
+
+The exporter only ever needs a read-only key, and it never works around a
+missing permission. When Octopus refuses a call, the exporter leaves those
+metrics empty, keeps collecting the rest, and logs a warning starting with
+`ACTION NEEDED` that names the endpoint, the metrics affected and the read-only
+permission to grant. Each warning repeats at most once an hour.
+
+The two problems it finds most often:
+
+- **Spaces are missing.** The exporter lists spaces with `/api/spaces/all`,
+  which needs the system permission `SpaceView`. System permissions only apply
+  on a team that's accessible in all spaces, so a service account that is only
+  in space-scoped teams gets a short list. The exporter logs the spaces it's
+  missing. To fix it, add the service account to a team that's accessible in
+  all spaces, with the built-in **Read Only** role.
+- **License data is refused.** License usage and status are instance-wide, so a
+  role granted in a space can't unlock them. Add the service account to a team
+  that's accessible in all spaces, with the built-in **Read Only** role, which
+  is confirmed to read license data. Node and freeze data are instance-wide
+  too; if Read Only can't read them, leave those metrics out.
+
+In a space, the built-in **Space Viewer** role is read-only and holds every
+view permission the exporter needs. The report also lists grants restricted to
+some projects, environments or tenants: Octopus answers those calls, but
+counts cover only what's in scope. Permission changes apply to the existing
+key, so run the check again straight away to confirm.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `exporter.py`, `Dockerfile` | The exporter and its distroless image |
+| `check_permissions.py` | Reports what the API key can't read, and the permission to grant |
 | `requirements.in`, `requirements.txt` | Direct dependencies, and every dependency pinned with hashes |
 | `docker-compose.yml`, `.env.example` | Local stack and its settings |
 | `prometheus.yml`, `octopus-alerts.yml` | Scrape config and alert rules |
@@ -126,7 +173,7 @@ What you need to do:
 4. **Run in your own monitoring stack.** The Compose file is for local
    validation. Prometheus and Alertmanager have no sign-in of their own, so
    don't publish their ports beyond `127.0.0.1` without an authenticating
-   reverse proxy. Replace Mailpit with your SMTP server or Teams webhook.
+   reverse proxy.
 5. **Build from a reviewed commit.** Build and scan the image in your own CI,
    or push it from this workflow to your registry, and deploy by digest.
 
@@ -191,8 +238,12 @@ Prometheus on http://localhost:19090. Stop it with:
   project, tenant or task gets an `ENABLE_*` or cap setting in `exporter.py`,
   `docker-compose.yml`, `.env.example` and the settings table above.
 - **Missing permissions don't stop the poll.** For an endpoint the service
-  account might not be able to read, catch `HTTPError`, log a warning that
-  says what was skipped and carry on.
+  account might not be able to read, catch `HTTPError`, call `advise(err)` and
+  carry on. Don't work around a refusal with another endpoint or a broader
+  permission: the key stays read-only, and the log tells the user what to grant.
+  Add the endpoint's permission to `PERMISSION_HINTS` in `exporter.py`, and to
+  `SYSTEM_CHECKS` or `SPACE_CHECKS` in `check_permissions.py` with the
+  dashboards it feeds.
 
 ### Check your change
 
@@ -204,7 +255,9 @@ them again, with the Trivy scans, on every pull request:
     dev/stack_test.sh
 
 The smoke test starts the mock and the exporter and fails if a metric family
-has no samples, a known value is wrong or the API key follows a redirect. The
+has no samples, a known value is wrong or the API key follows a redirect. It
+also runs `check_permissions.py` against the mock as a key with too few
+permissions (`MOCK_DENY` and `MOCK_SPACE_MEMBER_ONLY` in `dev/mock_octopus.py`). The
 second command fails if the committed dashboard JSON doesn't match the
 generator. The stack test checks that Prometheus scrapes the exporter, the
 alert rules and routing load, all seven dashboards load and every panel query

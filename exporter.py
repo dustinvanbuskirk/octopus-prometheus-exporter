@@ -228,6 +228,76 @@ def get(path, **params):
     return resp.json()
 
 
+# What to tell the user when Octopus refuses a call: the permission a read-only
+# role needs, and the metrics that stay empty until it's granted. The exporter
+# never works around a refusal; it reports it and carries on with what it can read.
+ALL_SPACES_TEAM = ("add the service account to a team that's accessible in all spaces, with a read-only role "
+                   "such as the built-in Read Only role")
+PERMISSION_HINTS = [
+    (r"/api/spaces", "SpaceView", "the space list, so every space's metrics", ALL_SPACES_TEAM),
+    (r"/api/licenses/", "a system-level view permission", "license usage and status", ALL_SPACES_TEAM),
+    (r"/api/octopusservernodes", "a system-level view permission", "node and task cap metrics", ALL_SPACES_TEAM),
+    (r"/api/deploymentfreezes", "a system-level view permission", "deployment freeze counts", ALL_SPACES_TEAM),
+    (r"/api/tasks|/tasks/", "TaskView", "task queue, duration and approval metrics", None),
+    (r"/teams/", "TeamView", "team membership counts", None),
+    (r"/workers|/workerpools", "WorkerView", "worker counts and versions", None),
+    (r"/machines", "MachineView", "deployment target metrics", None),
+    (r"/events", "EventView", "compliance policy blocks", None),
+    (r"/interruptions", "InterruptionView", "manual intervention and guided failure metrics", None),
+    (r"/runbookRuns|/runbooks", "RunbookView and RunbookRunView", "runbook metrics", None),
+    (r"/deployments|/dashboard", "DeploymentView", "deployment metrics", None),
+    (r"/releases|/progression", "ReleaseView", "release and lead time metrics", None),
+    (r"/projects", "ProjectView", "project inventory", None),
+    (r"/environments", "EnvironmentView", "environment inventory", None),
+    (r"/tenants", "TenantView", "tenant metrics", None),
+]
+ADVICE_REPEAT_SECONDS = 3600
+_advised = {}
+
+
+def octopus_says(resp):
+    """Octopus's own explanation from an error response, such as which query parameter is missing."""
+    try:
+        body = resp.json()
+    except (AttributeError, ValueError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    parts = [body.get("ErrorMessage") or "", *[str(e) for e in body.get("Errors") or []]]
+    text = " ".join(p for p in parts if p)
+    return f". Octopus says: {text[:300]}" if text else ""
+
+
+def advise(err, context=""):
+    """Log what the user needs to change when Octopus refuses a call, at most once an hour per endpoint."""
+    resp = getattr(err, "response", None)
+    status = getattr(resp, "status_code", None)
+    path = urlparse(getattr(resp, "url", "") or "").path
+    if status not in (401, 403):
+        log.warning("Skipped %s: %s%s", context or path or "a call", err, octopus_says(resp))
+        return
+    if status == 401:
+        if time.monotonic() - _advised.get(401, -ADVICE_REPEAT_SECONDS) >= ADVICE_REPEAT_SECONDS:
+            _advised[401] = time.monotonic()
+            log.warning("ACTION NEEDED: Octopus rejected the API key (HTTP 401). It's wrong, expired or revoked, or "
+                        "its user is inactive. Create a new key for the service account and update the secret.")
+        return
+    permission, empty, fix = "a view permission", "some metrics", None
+    for pattern, perm, what, how in PERMISSION_HINTS:
+        if re.search(pattern, path):
+            permission, empty, fix = perm, what, how
+            break
+    generic = re.sub(r"/(Spaces|Projects|ServerTasks|Releases)-\d+", r"/\1-n", path)
+    if time.monotonic() - _advised.get(generic, -ADVICE_REPEAT_SECONDS) < ADVICE_REPEAT_SECONDS:
+        return
+    _advised[generic] = time.monotonic()
+    where = f" in {context}" if context else ""
+    log.warning("ACTION NEEDED: Octopus refused %s (HTTP %s)%s, so %s stay empty. Grant the service account %s: %s. "
+                "Run check_permissions.py to list every missing permission.",
+                generic, status, where, empty, permission,
+                fix or "give its team a read-only role such as Space Viewer in that space")
+
+
 def items(result):
     """Return the list of items from either a paged result or a plain list."""
     return result if isinstance(result, list) else result.get("Items", [])
@@ -325,7 +395,8 @@ def collect_approvals(queued_tasks):
     for task in queued_tasks[:APPROVAL_SCAN_CAP]:
         try:
             details = get(f"/api/{task['SpaceId']}/tasks/{task['Id']}/details", verbose="false")
-        except requests.HTTPError:
+        except requests.HTTPError as err:
+            advise(err)
             continue
         detail = details.get("Task", task)
         if detail.get("HasPendingPreconditions") and "Approval" in (detail.get("PendingPreconditionTypes") or []):
@@ -366,8 +437,8 @@ def find_runbook_run(space_id, task_id):
         try:
             for run in items(get(f"/api/{space_id}/runbookRuns", take=DEPLOYMENT_LOOKUP_TAKE)):
                 _runbook_runs_by_task[run.get("TaskId")] = run
-        except requests.HTTPError:
-            pass
+        except requests.HTTPError as err:
+            advise(err, name_of("spaces", space_id))
     return _runbook_runs_by_task.get(task_id)
 
 
@@ -386,7 +457,8 @@ def release_assembled(space_id, release_id):
         try:
             release = get(f"/api/{space_id}/releases/{release_id}")
             _release_assembled[release_id] = parse_time(release.get("Assembled"))
-        except requests.HTTPError:
+        except requests.HTTPError as err:
+            advise(err, name_of("spaces", space_id))
             _release_assembled[release_id] = None
     return _release_assembled.get(release_id)
 
@@ -494,6 +566,30 @@ def collect_spaces():
     spaces = [s for s in items(get("/api/spaces/all")) if SPACE_FILTER.fullmatch(s.get("Name", ""))]
     names["spaces"] = {s["Id"]: s.get("Name", s["Id"]) for s in spaces}
     SPACES.set(len(spaces))
+    report_hidden_spaces()
+
+
+def report_hidden_spaces():
+    """Log spaces the service account belongs to that /api/spaces/all leaves out, so the user can fix the team.
+
+    /api/spaces/all needs the system permission SpaceView, which only applies on a
+    team that's accessible in all spaces. The exporter doesn't collect the missing
+    spaces another way: it reports them, and the fix is a read-only team change.
+    """
+    try:
+        user_id = get("/api/users/me")["Id"]
+        member = items(get(f"/api/users/{user_id}/spaces"))
+    except (requests.HTTPError, KeyError, TypeError, ValueError):
+        return
+    hidden = sorted(s.get("Name", s.get("Id", "?")) for s in member
+                    if s.get("Id") not in names["spaces"] and SPACE_FILTER.fullmatch(s.get("Name", "")))
+    key = ",".join(hidden)
+    if hidden and time.monotonic() - _advised.get(("spaces", key), -ADVICE_REPEAT_SECONDS) >= ADVICE_REPEAT_SECONDS:
+        _advised[("spaces", key)] = time.monotonic()
+        log.warning("ACTION NEEDED: the service account is a member of %s, but /api/spaces/all doesn't list %s, "
+                    "so %s not collected. That list needs SpaceView: %s. Run check_permissions.py for details.",
+                    ", ".join(hidden), "it" if len(hidden) == 1 else "them",
+                    "it is" if len(hidden) == 1 else "they are", ALL_SPACES_TEAM)
 
 
 def count(path):
@@ -519,7 +615,7 @@ def collect_space_inventory(space_id, space):
         for team in items(get(f"/api/{space_id}/teams/all")):
             TEAM_MEMBERS.labels(space=space, team=team.get("Name", team.get("Id"))).set(len(team.get("MemberUserIds") or []))
     except requests.HTTPError as err:
-        log.warning("Teams skipped for %s: %s", space, err)
+        advise(err, space)
 
     collect_machines(space_id, space)
     collect_workers(space_id, space)
@@ -582,7 +678,7 @@ def collect_workers(space_id, space):
         pools = {p["Id"]: p.get("Name", p["Id"]) for p in items(get(f"/api/{space_id}/workerpools/all"))}
         workers = items(get(f"/api/{space_id}/workers/all"))
     except requests.HTTPError as err:
-        log.warning("Workers skipped for %s: %s", space, err)
+        advise(err, space)
         return
     counts, versions = {}, {}
     for worker in workers:
@@ -652,15 +748,28 @@ def collect_defects():
         for project_id in _projects_by_space.get(space_id, [])[:DEFECT_SCAN_MAX_PROJECTS]:
             try:
                 progression = get(f"/api/{space_id}/projects/{project_id}/progression")
-            except requests.HTTPError:
+            except requests.HTTPError as err:
+                advise(err, space)
                 continue
             blocked += sum(1 for r in progression.get("Releases", []) if r.get("HasUnresolvedDefect"))
         DEFECT_RELEASES.labels(space=space).set(blocked)
 
 
+def deployment_freezes():
+    """Yield current and future freezes. The endpoint requires both skip and take, and returns a Count."""
+    skip = 0
+    while True:
+        page = get("/api/deploymentfreezes", includeComplete="false", skip=skip, take=PAGE_SIZE)
+        freezes = page.get("DeploymentFreezes") or []
+        yield from freezes
+        skip += len(freezes)
+        if not freezes or skip >= (page.get("Count") or 0):
+            return
+
+
 def collect_freezes(now):
     active = upcoming = 0
-    for freeze in get("/api/deploymentfreezes", includeComplete="false", take=1000).get("DeploymentFreezes", []):
+    for freeze in deployment_freezes():
         start, end = parse_time(freeze.get("Start")), parse_time(freeze.get("End"))
         if start and end and start <= now <= end:
             active += 1
@@ -711,8 +820,13 @@ def poll_inventory(now):
             try:
                 part()
             except requests.HTTPError as err:
-                log.warning("Inventory part skipped: %s", err)
+                advise(err)
         INVENTORY_UP.set(1)
+    except requests.HTTPError as err:
+        if getattr(err.response, "status_code", None) in (401, 403):
+            advise(err)
+        log.error("Inventory poll failed: %s", err)
+        INVENTORY_UP.set(0)
     except Exception:  # noqa: BLE001
         log.exception("Inventory poll failed")
         INVENTORY_UP.set(0)
@@ -736,8 +850,13 @@ def poll():
             try:
                 part()
             except requests.HTTPError as err:
-                log.warning("Fast poll part skipped: %s", err)
+                advise(err)
         UP.set(1)
+    except requests.HTTPError as err:
+        if getattr(err.response, "status_code", None) in (401, 403):
+            advise(err)
+        log.error("Poll failed: %s", err)
+        UP.set(0)
     except Exception:  # noqa: BLE001
         log.exception("Poll failed")
         UP.set(0)

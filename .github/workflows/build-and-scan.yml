@@ -57,7 +57,7 @@ jobs:
       - name: Static analysis (bandit) and dependency audit (pip-audit)
         run: |
           pip install bandit==1.9.4 pip-audit==2.10.1
-          bandit -q -r exporter.py dev grafana/build_dashboards.py
+          bandit -q -r exporter.py check_permissions.py dev grafana/build_dashboards.py
           pip-audit -r requirements.txt --require-hashes --progress-spinner off
 
   stack:

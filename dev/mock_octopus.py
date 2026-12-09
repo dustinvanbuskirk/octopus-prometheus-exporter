@@ -12,6 +12,13 @@ Run it on its own:
 
 The API key must be API-TEST; any other key gets a 401, which is how you test
 the exporter's error handling. To cover a new endpoint, add a branch to route().
+
+To act like a key with too few permissions (for check_permissions.py):
+
+    MOCK_DENY=licenses,teams/all   any path containing one of these gets a 403
+    MOCK_SPACE_MEMBER_ONLY=1       /api/spaces/all leaves out Spaces-2, as it does
+                                   for a user without SpaceView who is still a
+                                   member of a team in that space
 """
 
 import json
@@ -169,11 +176,35 @@ def space_route(space, rest, query):
     return None
 
 
+DENY = [d for d in os.environ.get("MOCK_DENY", "").split(",") if d]
+MEMBER_ONLY = os.environ.get("MOCK_SPACE_MEMBER_ONLY") == "1"
+
+USER = {"Id": "Users-1", "Username": "metrics-exporter", "IsService": True, "IsActive": True}
+PERMISSIONS = {
+    "SystemPermissions": [] if MEMBER_ONLY else ["SpaceView", "TaskView", "EventView"],
+    "Teams": [{"Id": "Teams-1", "Name": "Metrics readers"}],
+    "SpacePermissions": {
+        "ProjectView": [{"SpaceId": "Spaces-1"}, {"SpaceId": "Spaces-2"}],
+        "DeploymentView": [{"SpaceId": "Spaces-1", "RestrictedToEnvironmentIds": ["Environments-1"]}],
+    },
+}
+
+
+class BadRequest(Exception):
+    """Raised by a route to answer 400 with Octopus's validation error shape."""
+
+
 def route(path, query):
     if path == "/api":
         return {"Version": "2026.3.1234"}
     if path == "/api/spaces/all":
+        return SPACES[:1] if MEMBER_ONLY else SPACES
+    if path == "/api/users/me":
+        return USER
+    if path == "/api/users/Users-1/spaces":
         return SPACES
+    if path == "/api/users/Users-1/permissions":
+        return PERMISSIONS
     if path == "/api/octopusservernodes/summary":
         return {"Nodes": [
             {"Name": "node-a", "MaxConcurrentTasks": 5, "RunningTaskCount": 1},
@@ -184,10 +215,13 @@ def route(path, query):
     if path == "/api/licenses/licenses-current-status":
         return {"IsCompliant": True, "DaysToEffectiveExpiryDate": 120}
     if path == "/api/deploymentfreezes":
-        return {"DeploymentFreezes": [
-            {"Start": ago(60), "End": ahead(days=1)},
-            {"Start": ahead(days=3), "End": ahead(days=4)},
-        ]}
+        # Like Octopus, refuse the request unless both skip and take are given.
+        missing = [f"The {k.title()} field is required." for k in ("skip", "take") if k not in query]
+        if missing:
+            raise BadRequest(missing)
+        freezes = [{"Start": ago(60), "End": ahead(days=1)}, {"Start": ahead(days=3), "End": ahead(days=4)}]
+        skip, take = int(query["skip"]), int(query["take"])
+        return {"DeploymentFreezes": freezes[skip:skip + take], "Count": len(freezes)}
     if path == "/api/tasks":
         return tasks(query)
     match = re.match(r"/api/(Spaces-\d+)/(.*)", path)
@@ -205,7 +239,14 @@ class Handler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         if self.headers.get("X-Octopus-ApiKey") != API_KEY:
             return self.reply(401, {"ErrorMessage": "Invalid API key"})
-        body = route(url.path, query)
+        denied = next((d for d in DENY if d in url.path), None)
+        if denied:
+            return self.reply(403, {"ErrorMessage": "You do not have permission to perform this action. "
+                                    "Please contact your Octopus administrator. Missing permission: MockDenied"})
+        try:
+            body = route(url.path, query)
+        except BadRequest as err:
+            return self.reply(400, {"ErrorMessage": "There was a problem with your request.", "Errors": err.args[0]})
         if body is None:
             return self.reply(404, {"ErrorMessage": f"Mock has no route for {url.path}"})
         self.reply(200, body)
