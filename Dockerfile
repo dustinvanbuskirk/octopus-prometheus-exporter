@@ -10,7 +10,7 @@ COPY requirements.txt /tmp/requirements.txt
 # Every package, including the ones requests pulls in, is pinned with a hash.
 RUN pip install --no-cache-dir --require-hashes --no-compile --target /deps -r /tmp/requirements.txt
 
-FROM gcr.io/distroless/python3-debian13:nonroot@sha256:a776eb5b6be753e3b29c1c45ddb7c4f1c1f813c35089f9598686d2b3b2e984ec
+FROM gcr.io/distroless/python3-debian13:nonroot@sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0
 
 LABEL org.opencontainers.image.title="octopus-prometheus-exporter" \
       org.opencontainers.image.description="Read-only Prometheus exporter for the Octopus Deploy REST API"
