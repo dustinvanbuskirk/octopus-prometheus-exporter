@@ -21,7 +21,7 @@ ENV PYTHONPATH=/app/deps \
 
 WORKDIR /app
 COPY --from=build /deps /app/deps
-COPY exporter.py /app/
+COPY exporter.py check_permissions.py /app/
 
 # 65532 is distroless's "nonroot" user. A numeric user lets Kubernetes enforce runAsNonRoot.
 USER 65532:65532

@@ -6,7 +6,9 @@ It starts the mock, starts the exporter on a spare port, waits for both polling
 tiers to finish, then checks that every metric family defined in exporter.py
 has at least one sample and that a few values match the mock's data. A second
 check points the exporter at a server that redirects to another host and fails
-if the API key reaches that host. It exits non-zero and prints what is wrong if
+if the API key reaches that host. A third runs the mock as a key with too few
+permissions, and checks that check_permissions.py names each problem and that
+the exporter still finds spaces /api/spaces/all leaves out. It exits non-zero and prints what is wrong if
 anything fails.
 """
 
@@ -14,7 +16,7 @@ import http.server
 import os
 import re
 import socket
-# Only ever runs exporter.py with a fixed argument list.
+# Only ever runs exporter.py, check_permissions.py and the mock with fixed argument lists.
 import subprocess  # nosec B404
 import sys
 import threading
@@ -149,9 +151,63 @@ def check_redirect_keeps_key():
     return problems, log
 
 
+def start_mock(**env):
+    """Run the mock in its own process, because its permission modes are read at start-up."""
+    port = free_port()
+    mock = subprocess.Popen([sys.executable, str(ROOT / "dev" / "mock_octopus.py"), str(port)],  # nosec B603
+                            env=dict(os.environ, **env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    return mock, f"http://127.0.0.1:{port}"
+
+
+def run_checker(url, key=mock_octopus.API_KEY):
+    env = dict(os.environ, OCTOPUS_URL=url, OCTOPUS_API_KEY=key)
+    done = subprocess.run([sys.executable, str(ROOT / "check_permissions.py")], env=env,  # nosec B603
+                          capture_output=True, text=True, timeout=60, check=False)
+    return done.returncode, done.stdout + done.stderr
+
+
+def check_permission_checker():
+    """check_permissions.py passes a full key, names each gap in a restricted one, and rejects a bad key."""
+    problems, logs = [], []
+    mock, url = start_mock()
+    try:
+        code, out = run_checker(url)
+        logs.append(out)
+        if code != 0:
+            problems.append(f"full-access key: expected exit 0, got {code}")
+        code, out = run_checker(url, key="API-WRONG")
+        if code != 2 or "key was rejected" not in out:
+            problems.append(f"bad key: expected exit 2 and 'key was rejected', got {code}")
+    finally:
+        mock.terminate()
+    mock, url = start_mock(MOCK_DENY="licenses,teams/all", MOCK_SPACE_MEMBER_ONLY="1")
+    try:
+        code, out = run_checker(url)
+        logs.append(out)
+        if code != 1:
+            problems.append(f"restricted key: expected exit 1, got {code}")
+        for wanted in ("Spaces missing from /api/spaces/all", "every metric for Platform", "License usage",
+                       "License status", "Teams (Default)", "grant TeamView in Default"):
+            if wanted not in out:
+                problems.append(f"restricted key: report doesn't mention {wanted!r}")
+        values, log = run_exporter(url, lambda v: v.get("octopus_inventory_up") == 1)
+        logs.append(log)
+        if values.get("octopus_spaces") != 2:
+            problems.append(f"exporter with a member-only key: expected 2 spaces, got {values.get('octopus_spaces')}")
+    finally:
+        mock.terminate()
+    return problems, "\n".join(logs)
+
+
 def main():
     failed = False
-    for check in (check_metrics, check_redirect_keeps_key):
+    for check in (check_metrics, check_redirect_keeps_key, check_permission_checker):
         problems, log = check()
         if problems:
             failed = True
@@ -159,7 +215,7 @@ def main():
         else:
             print(f"OK   {check.__name__}")
     if not failed:
-        print(f"All checks passed: {len(families())} metric families, {len(EXPECTED)} value checks, redirect safety")
+        print(f"All checks passed: {len(families())} metric families, {len(EXPECTED)} value checks, redirect safety, permission checker")
     return 1 if failed else 0
 
 

@@ -36,11 +36,48 @@ Check the configuration and send a test alert:
 
 Stop it with `docker compose down` (add `-v` to delete stored data).
 
+## Check the API key's permissions
+
+If a dashboard is empty or a space is missing, check what the key can read:
+
+    docker compose run --rm --build --entrypoint python3 octopus-exporter /app/check_permissions.py
+
+Or without Docker (Python 3.10 or later, no packages needed):
+
+    OCTOPUS_URL=https://octopus.example.com OCTOPUS_API_KEY=API-XXXX python3 check_permissions.py
+
+It calls every endpoint the exporter uses, in every space, with GET requests
+only, and never prints the key. For each call Octopus refuses, it shows the
+metrics and dashboards that go empty, Octopus's own message and the
+permission to grant. It exits 0 when everything is readable, 1 when something
+is refused and 2 when the URL or key doesn't work.
+
+The two problems it finds most often:
+
+- **Spaces are missing.** The exporter lists spaces with `/api/spaces/all`,
+  which needs the system permission `SpaceView`. A user that is only in
+  space-scoped teams doesn't have it. The exporter now also adds the spaces the
+  user is a member of, and logs a warning when it has to. To fix it at the
+  source, add the user to a team that isn't scoped to a space, with the
+  built-in **Read Only** role.
+- **License data is refused.** License usage and status are instance-wide, so a
+  role granted in a space can't unlock them. Octopus's docs don't name a
+  separate permission for them: read the missing permission in the report, and
+  try the **Read Only** role on a team that isn't scoped to a space first, then
+  System Manager.
+
+In a space, the built-in **Space Viewer** role holds every view permission the
+exporter needs. The report also lists grants restricted to some projects,
+environments or tenants: Octopus answers those calls, but counts cover only
+what's in scope. Permission changes apply to the existing key, so run the
+check again straight away to confirm.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `exporter.py`, `Dockerfile` | The exporter and its distroless image |
+| `check_permissions.py` | Reports what the API key can't read, and the permission to grant |
 | `requirements.in`, `requirements.txt` | Direct dependencies, and every dependency pinned with hashes |
 | `docker-compose.yml`, `.env.example` | Local stack and its settings |
 | `prometheus.yml`, `octopus-alerts.yml` | Scrape config and alert rules |
@@ -192,7 +229,9 @@ Prometheus on http://localhost:19090. Stop it with:
   `docker-compose.yml`, `.env.example` and the settings table above.
 - **Missing permissions don't stop the poll.** For an endpoint the service
   account might not be able to read, catch `HTTPError`, log a warning that
-  says what was skipped and carry on.
+  says what was skipped and carry on. Add the endpoint to `SYSTEM_CHECKS` or
+  `SPACE_CHECKS` in `check_permissions.py`, with the permission it needs and
+  the dashboards it feeds.
 
 ### Check your change
 
@@ -204,7 +243,9 @@ them again, with the Trivy scans, on every pull request:
     dev/stack_test.sh
 
 The smoke test starts the mock and the exporter and fails if a metric family
-has no samples, a known value is wrong or the API key follows a redirect. The
+has no samples, a known value is wrong or the API key follows a redirect. It
+also runs `check_permissions.py` against the mock as a key with too few
+permissions (`MOCK_DENY` and `MOCK_SPACE_MEMBER_ONLY` in `dev/mock_octopus.py`). The
 second command fails if the committed dashboard JSON doesn't match the
 generator. The stack test checks that Prometheus scrapes the exporter, the
 alert rules and routing load, all seven dashboards load and every panel query

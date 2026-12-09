@@ -491,7 +491,26 @@ def collect_interruptions(now):
 
 
 def collect_spaces():
-    spaces = [s for s in items(get("/api/spaces/all")) if SPACE_FILTER.fullmatch(s.get("Name", ""))]
+    # /api/spaces/all needs the system permission SpaceView. A key whose user only
+    # belongs to space-scoped teams gets a partial list (or a refusal), so add the
+    # spaces the user is a member of, which is what that user sees in the web UI.
+    found, refused = {}, None
+    try:
+        found.update({s["Id"]: s for s in items(get("/api/spaces/all"))})
+    except requests.HTTPError as err:
+        refused = err
+    try:
+        user_id = get("/api/users/me")["Id"]
+        member = {s["Id"]: s for s in items(get(f"/api/users/{user_id}/spaces"))}
+        extra = sorted(s.get("Name", i) for i, s in member.items() if i not in found)
+        if extra:
+            log.warning("Spaces missing from /api/spaces/all, added from the user's memberships: %s. "
+                        "Grant SpaceView (run check_permissions.py) to list them directly.", ", ".join(extra))
+        found.update(member)
+    except (requests.HTTPError, KeyError, TypeError) as err:
+        if refused:
+            raise refused from err
+    spaces = [s for s in found.values() if SPACE_FILTER.fullmatch(s.get("Name", ""))]
     names["spaces"] = {s["Id"]: s.get("Name", s["Id"]) for s in spaces}
     SPACES.set(len(spaces))
 
