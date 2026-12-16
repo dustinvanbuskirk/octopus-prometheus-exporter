@@ -4,7 +4,7 @@
 # Dependabot (.github/dependabot.yml) proposes updates as they are patched.
 # The builder's Python minor version must match the runtime's (3.13).
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS build
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 COPY requirements.txt /tmp/requirements.txt
 # Every package, including the ones requests pulls in, is pinned with a hash.
